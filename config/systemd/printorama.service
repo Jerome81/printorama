@@ -1,0 +1,21 @@
+[Unit]
+Description=Printorama Receipt Printer & Cash Drawer Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cafe
+Group=cafe
+SupplementaryGroups=dialout
+WorkingDirectory=/home/cafe/code/printorama
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/home/cafe/code/printorama/.env
+ExecStart=/usr/bin/python3 /home/cafe/code/printorama/server.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+

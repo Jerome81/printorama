@@ -5,27 +5,44 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import json
 import logging
 import os
+import signal
 import threading
+import time
 import urllib.parse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 try:
-    from escpos.printer import Dummy, Usb
+    from escpos.printer import Dummy
     HAS_ESCPOS = True
 except ImportError:
     Dummy = None  # type: ignore[assignment]
-    Usb = None  # type: ignore[assignment]
     HAS_ESCPOS = False
+
+try:
+    import usb.core
+    import usb.util
+    HAS_PYUSB = True
+except ImportError:
+    usb = None  # type: ignore[assignment]
+    HAS_PYUSB = False
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_VENDOR_ID = 0x04B8
 DEFAULT_PRODUCT_ID = 0x0E20
+DEFAULT_USB_TIMEOUT_MS = 5000
+DEFAULT_IN_EP = 0x82
+DEFAULT_OUT_EP = 0x01
+USB_WRITE_CHUNK_SIZE = 4096
+USB_DRAIN_TIMEOUT_MS = 15
+USB_DRAIN_MAX_PACKETS = 16
+ESC_POS_DISABLE_ASB = b"\x1da\x00"  # GS a 0: disable Automatic Status Back
 RECEIPT_WIDTH = 42  # Standard 80mm Font A width on Epson TM-m30 (42 columns)
 
 STORE_HEADER_LINES = [
@@ -258,18 +275,318 @@ def render_receipt_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) ->
 
 
 class EpsonReceiptPrinter:
-    """Manages thread-safe printing to Epson TM-m30 (04b8:0e20) via python-escpos."""
+    """
+    Manages thread-safe printing to Epson TM-m30 / TM-m30II over persistent PyUSB.
+
+    Why we avoid python-escpos's Usb() wrapper directly:
+    - Older python-escpos (e.g. 2.0.0) calls set_configuration() + device.reset()
+      on every open() with timeout=0. Opening/resetting/closing per HTTP request
+      hammers the TM-m30 / TM-m30II USB controller and allows usblp/CUPS to
+      re-attach between requests, which can wedge the printer's internal buffer
+      into 20-30s stalls until power-cycled.
+    - Keeping a persistent claimed USB handle (without calling device.reset()),
+      disabling Automatic Status Back (GS a 0), draining any unread Bulk-IN
+      status packets, and batching each receipt into one contiguous ESC/POS
+      buffer eliminates both reset stalls and Bulk-IN FIFO backups.
+    """
 
     def __init__(
         self,
         vendor_id: int = DEFAULT_VENDOR_ID,
         product_id: int = DEFAULT_PRODUCT_ID,
         default_mock: bool = False,
+        usb_timeout_ms: int = DEFAULT_USB_TIMEOUT_MS,
+        interface: int = 0,
     ) -> None:
         self.vendor_id = vendor_id
         self.product_id = product_id
         self.default_mock = default_mock
+        self.usb_timeout_ms = max(500, int(usb_timeout_ms))
+        self.interface = interface
         self._lock = threading.Lock()
+        self._device: Any = None
+        self._out_ep: int = DEFAULT_OUT_EP
+        self._in_ep: int = DEFAULT_IN_EP
+        self._writes_count: int = 0
+        self._reconnects_count: int = 0
+        self._drained_in_bytes: int = 0
+        self._last_error: str | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._device is not None
+
+    def health_info(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": "ok",
+                "service": "printer",
+                "device": f"{self.vendor_id:04x}:{self.product_id:04x}",
+                "mock_mode": self.default_mock,
+                "escpos_installed": HAS_ESCPOS,
+                "pyusb_installed": HAS_PYUSB,
+                "usb_connected": self._device is not None,
+                "out_ep": f"0x{self._out_ep:02x}" if self._device is not None else None,
+                "in_ep": f"0x{self._in_ep:02x}" if self._device is not None else None,
+                "usb_timeout_ms": self.usb_timeout_ms,
+                "usb_writes": self._writes_count,
+                "usb_reconnects": self._reconnects_count,
+                "drained_in_bytes": self._drained_in_bytes,
+                "last_error": self._last_error,
+            }
+
+    def connect(self) -> bool:
+        """Best-effort eager connect (used at startup or /reconnect)."""
+        if self.default_mock:
+            return False
+        with self._lock:
+            self._ensure_usb_connected_locked()
+            return self._device is not None
+
+    def reconnect(self) -> dict[str, Any]:
+        """Force a clean close and reconnect of the USB handle."""
+        with self._lock:
+            self._close_usb_locked()
+            if not self.default_mock:
+                self._ensure_usb_connected_locked()
+                self._reconnects_count += 1
+            return {
+                "success": True,
+                "status": "reconnected",
+                "device": f"{self.vendor_id:04x}:{self.product_id:04x}",
+                "usb_connected": self._device is not None,
+                "out_ep": f"0x{self._out_ep:02x}" if self._device is not None else None,
+                "in_ep": f"0x{self._in_ep:02x}" if self._device is not None else None,
+            }
+
+    def close(self) -> None:
+        """Cleanly release the persistent USB handle on server shutdown."""
+        with self._lock:
+            self._close_usb_locked()
+
+    def _close_usb_locked(self) -> None:
+        dev = self._device
+        self._device = None
+        if dev is None or not HAS_PYUSB or usb is None:
+            return
+        try:
+            usb.util.release_interface(dev, self.interface)
+        except Exception:
+            pass
+        try:
+            usb.util.dispose_resources(dev)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_usb_timeout(exc: Exception) -> bool:
+        if HAS_PYUSB and usb is not None:
+            timeout_cls = getattr(usb.core, "USBTimeoutError", None)
+            if timeout_cls is not None and isinstance(exc, timeout_cls):
+                return True
+        return getattr(exc, "errno", None) in (errno.ETIMEDOUT, 110)
+
+    def _drain_in_endpoint_locked(self, dev: Any, context: str) -> int:
+        """Read and discard any queued status/ASB bytes from the Bulk-IN endpoint."""
+        if self._in_ep is None or not HAS_PYUSB or usb is None:
+            return 0
+        total = 0
+        for _ in range(USB_DRAIN_MAX_PACKETS):
+            try:
+                chunk = dev.read(self._in_ep, 64, timeout=USB_DRAIN_TIMEOUT_MS)
+            except usb.core.USBError as exc:
+                if self._is_usb_timeout(exc):
+                    break
+                if getattr(exc, "errno", None) in (errno.EPIPE, 32):
+                    try:
+                        dev.clear_halt(self._in_ep)
+                    except Exception:
+                        pass
+                logger.debug("USB IN drain (%s) stopped on error: %s", context, exc)
+                break
+            except Exception as exc:
+                logger.debug("USB IN drain (%s) stopped: %s", context, exc)
+                break
+            if not chunk:
+                break
+            total += len(chunk)
+        if total > 0:
+            self._drained_in_bytes += total
+            logger.info("Drained %d unread byte(s) from USB IN endpoint 0x%02x (%s)", total, self._in_ep, context)
+        return total
+
+    def _ensure_usb_connected_locked(self) -> Any:
+        if self._device is not None:
+            return self._device
+
+        if not HAS_PYUSB or usb is None:
+            raise RuntimeError(
+                "pyusb ist nicht installiert. Bitte installieren Sie 'python-escpos' und 'pyusb'."
+            )
+
+        t0 = time.monotonic()
+        dev = usb.core.find(idVendor=self.vendor_id, idProduct=self.product_id)
+        if dev is None:
+            self._last_error = f"USB device {self.vendor_id:04x}:{self.product_id:04x} not found"
+            raise RuntimeError(
+                f"USB-Drucker {self.vendor_id:04x}:{self.product_id:04x} nicht gefunden "
+                "(nicht angeschlossen oder ausgeschaltet)."
+            )
+
+        try:
+            # Detach kernel driver (e.g. usblp) once if currently attached.
+            try:
+                if dev.is_kernel_driver_active(self.interface):
+                    dev.detach_kernel_driver(self.interface)
+                    logger.info("Detached kernel driver from USB interface %d", self.interface)
+            except (NotImplementedError, usb.core.USBError) as exc:
+                logger.debug("Kernel driver check/detach skipped: %s", exc)
+
+            # Reuse active configuration instead of resetting an already configured device.
+            cfg = None
+            try:
+                cfg = dev.get_active_configuration()
+            except usb.core.USBError:
+                cfg = None
+            if cfg is None:
+                dev.set_configuration()
+                cfg = dev.get_active_configuration()
+
+            intf = cfg[(self.interface, 0)]
+            ep_out = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            ep_in = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            self._out_ep = ep_out.bEndpointAddress if ep_out is not None else DEFAULT_OUT_EP
+            self._in_ep = ep_in.bEndpointAddress if ep_in is not None else DEFAULT_IN_EP
+
+            try:
+                usb.util.claim_interface(dev, self.interface)
+            except usb.core.USBError as exc:
+                if getattr(exc, "errno", None) in (errno.EBUSY, 16):
+                    raise RuntimeError(
+                        f"USB-Drucker {self.vendor_id:04x}:{self.product_id:04x} ist belegt "
+                        "(z.B. durch CUPS/usblp oder eine andere printorama-Instanz)."
+                    ) from exc
+                raise
+
+            # Drain any stale status bytes and disable Automatic Status Back (GS a 0)
+            # so unsolicited Bulk-IN status packets cannot fill the printer's send FIFO.
+            self._drain_in_endpoint_locked(dev, "pre-init")
+            try:
+                dev.write(self._out_ep, ESC_POS_DISABLE_ASB, timeout=self.usb_timeout_ms)
+            except usb.core.USBError as exc:
+                logger.warning("Failed to send GS a 0 (disable ASB) on connect: %s", exc)
+            self._drain_in_endpoint_locked(dev, "post-init")
+
+            self._device = dev
+            self._last_error = None
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            logger.info(
+                "Connected to USB printer %04x:%04x (out_ep=0x%02x, in_ep=0x%02x) in %.1f ms",
+                self.vendor_id,
+                self.product_id,
+                self._out_ep,
+                self._in_ep,
+                elapsed_ms,
+            )
+            return dev
+        except Exception as exc:
+            self._last_error = str(exc)
+            try:
+                usb.util.release_interface(dev, self.interface)
+            except Exception:
+                pass
+            try:
+                usb.util.dispose_resources(dev)
+            except Exception:
+                pass
+            raise
+
+    def _write_all_locked(self, dev: Any, data: bytes) -> tuple[int, Exception | None]:
+        total_written = 0
+        view = memoryview(data)
+        try:
+            while total_written < len(data):
+                chunk = view[total_written : total_written + USB_WRITE_CHUNK_SIZE]
+                n = dev.write(self._out_ep, chunk, timeout=self.usb_timeout_ms)
+                if n <= 0:
+                    raise RuntimeError("USB write returned 0 bytes")
+                total_written += n
+        except Exception as exc:
+            return total_written, exc
+        return total_written, None
+
+    def _send_usb_bytes_locked(self, data: bytes, operation: str) -> None:
+        if not data:
+            return
+        t0 = time.monotonic()
+        reused = self._device is not None
+        dev = self._ensure_usb_connected_locked()
+
+        total_written, err = self._write_all_locked(dev, data)
+        if err is not None:
+            # If the persistent handle went stale (e.g. printer power-cycled or cable
+            # replugged) before any bytes were transmitted, reconnect cleanly and retry once.
+            if reused and total_written == 0 and HAS_PYUSB and usb is not None and isinstance(err, usb.core.USBError):
+                logger.warning(
+                    "USB write failed during %s (%s); reconnecting and retrying once...",
+                    operation,
+                    err,
+                )
+                self._close_usb_locked()
+                dev = self._ensure_usb_connected_locked()
+                self._reconnects_count += 1
+                total_written, retry_err = self._write_all_locked(dev, data)
+                if retry_err is not None:
+                    self._last_error = str(retry_err)
+                    self._close_usb_locked()
+                    raise retry_err
+            else:
+                self._last_error = str(err)
+                self._close_usb_locked()
+                raise err
+
+        self._writes_count += 1
+        self._last_error = None
+        # Drain any unsolicited status/ASB bytes so the Bulk-IN FIFO never backs up.
+        self._drain_in_endpoint_locked(dev, operation)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        logger.info(
+            "USB %s sent %d byte(s) in %.1f ms (reused_handle=%s)",
+            operation,
+            total_written,
+            elapsed_ms,
+            reused,
+        )
+
+    def _build_receipt_bytes(self, rendered: dict[str, Any]) -> bytes:
+        if not HAS_ESCPOS or Dummy is None:
+            raise RuntimeError(
+                "python-escpos ist nicht installiert. Bitte installieren Sie 'python-escpos' und 'pyusb'."
+            )
+        buf = Dummy()
+        self._write_escpos(buf, rendered)
+        return bytes(buf.output)
+
+    def _build_drawer_bytes(self, pin: int) -> bytes:
+        if not HAS_ESCPOS or Dummy is None:
+            raise RuntimeError(
+                "python-escpos ist nicht installiert. Bitte installieren Sie 'python-escpos' und 'pyusb'."
+            )
+        buf = Dummy()
+        buf.cashdraw(pin)
+        return bytes(buf.output)
 
     def print_receipt(self, payload: dict[str, Any]) -> dict[str, Any]:
         is_mock = bool(payload.get("mock") or self.default_mock)
@@ -278,8 +595,7 @@ class EpsonReceiptPrinter:
         with self._lock:
             if is_mock:
                 if HAS_ESCPOS and Dummy is not None:
-                    p = Dummy()
-                    self._write_escpos(p, rendered)
+                    self._build_receipt_bytes(rendered)
                 logger.info("Mock receipt printed:\n%s", rendered["preview"])
                 print("\n--- MOCK RECEIPT START ---")
                 print(rendered["preview"], end="")
@@ -293,19 +609,8 @@ class EpsonReceiptPrinter:
                     "receipt_preview": rendered["preview"],
                 }
 
-            if not HAS_ESCPOS or Usb is None:
-                raise RuntimeError(
-                    "python-escpos ist nicht installiert. Bitte installieren Sie 'python-escpos' und 'pyusb'."
-                )
-
-            printer = Usb(self.vendor_id, self.product_id)
-            try:
-                self._write_escpos(printer, rendered)
-            finally:
-                try:
-                    printer.close()
-                except Exception:
-                    pass
+            raw_bytes = self._build_receipt_bytes(rendered)
+            self._send_usb_bytes_locked(raw_bytes, operation="print_receipt")
 
             return {
                 "success": True,
@@ -324,8 +629,7 @@ class EpsonReceiptPrinter:
         with self._lock:
             if is_mock:
                 if HAS_ESCPOS and Dummy is not None:
-                    p = Dummy()
-                    p.cashdraw(pin)
+                    self._build_drawer_bytes(pin)
                 logger.info("Mock cash drawer opened (pin=%d)", pin)
                 print(f"\n--- MOCK CASH DRAWER OPENED (pin={pin}) ---\n")
                 return {
@@ -337,19 +641,8 @@ class EpsonReceiptPrinter:
                     "result_message": f"Kassenschublade geöffnet (Mock-Modus, Pin {pin})",
                 }
 
-            if not HAS_ESCPOS or Usb is None:
-                raise RuntimeError(
-                    "python-escpos ist nicht installiert. Bitte installieren Sie 'python-escpos' und 'pyusb'."
-                )
-
-            printer = Usb(self.vendor_id, self.product_id)
-            try:
-                printer.cashdraw(pin)
-            finally:
-                try:
-                    printer.close()
-                except Exception:
-                    pass
+            raw_bytes = self._build_drawer_bytes(pin)
+            self._send_usb_bytes_locked(raw_bytes, operation=f"open_drawer(pin={pin})")
 
             return {
                 "success": True,
@@ -362,6 +655,7 @@ class EpsonReceiptPrinter:
 
     @staticmethod
     def _write_escpos(printer: Any, rendered: dict[str, Any]) -> None:
+        printer.hw("INIT")
         store_lines = rendered.get("store_header_lines") or STORE_HEADER_LINES
         if store_lines:
             printer.set(align="center", bold=True, double_height=True, double_width=False)
@@ -455,16 +749,7 @@ class PrinterRequestHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path in ("", "/health"):
-            self._send_json(
-                200,
-                {
-                    "status": "ok",
-                    "service": "printer",
-                    "device": f"{self.server.printer.vendor_id:04x}:{self.server.printer.product_id:04x}",
-                    "mock_mode": self.server.printer.default_mock,
-                    "escpos_installed": HAS_ESCPOS,
-                },
-            )
+            self._send_json(200, self.server.printer.health_info())
         elif path == "/open_drawer":
             mock_param = query.get("mock", [""])[0].lower() in ("1", "true", "yes")
             pin_raw = query.get("pin", ["2"])[0]
@@ -497,6 +782,22 @@ class PrinterRequestHandler(BaseHTTPRequestHandler):
             return
 
         logger.info("Received request for path %s", path)
+        if path == "/reconnect":
+            try:
+                result = self.server.printer.reconnect()
+                self._send_json(200, result)
+            except Exception as exc:
+                logger.exception("Error reconnecting USB printer")
+                self._send_json(
+                    500,
+                    {
+                        "success": False,
+                        "status": "error",
+                        "result_message": f"Fehler beim Neuverbinden des Druckers: {exc}",
+                    },
+                )
+            return
+
         if path == "/open_drawer":
             try:
                 pin = int(payload.get("pin", 2))
@@ -576,6 +877,12 @@ def main(argv: list[str] | None = None) -> None:
         help="USB Product ID in hex (default: 0e20)",
     )
     parser.add_argument(
+        "--usb-timeout-ms",
+        type=int,
+        default=int(os.environ.get("PRINTER_USB_TIMEOUT_MS", str(DEFAULT_USB_TIMEOUT_MS))),
+        help=f"USB bulk write timeout in milliseconds (default: {DEFAULT_USB_TIMEOUT_MS})",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         default=os.environ.get("PRINTER_MOCK", "").lower() in ("1", "true", "yes"),
@@ -592,14 +899,35 @@ def main(argv: list[str] | None = None) -> None:
         vendor_id=args.vendor_id,
         product_id=args.product_id,
         default_mock=args.mock,
+        usb_timeout_ms=args.usb_timeout_ms,
     )
+
+    if not args.mock:
+        try:
+            printer.connect()
+        except Exception as exc:
+            logger.warning(
+                "Initial USB connect to %04x:%04x deferred (will retry on first request): %s",
+                args.vendor_id,
+                args.product_id,
+                exc,
+            )
+
     server = PrinterHTTPServer((args.host, args.port), printer=printer)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        logger.info("Received SIGTERM, shutting down Receipt Printer Server...")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     logger.info(
-        "Receipt Printer Server listening on http://%s:%d (USB=%04x:%04x, default_mock=%s)",
+        "Receipt Printer Server listening on http://%s:%d (USB=%04x:%04x, timeout_ms=%d, default_mock=%s)",
         args.host,
         args.port,
         args.vendor_id,
         args.product_id,
+        args.usb_timeout_ms,
         args.mock,
     )
     try:
@@ -608,6 +936,7 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("Shutting down Receipt Printer Server...")
     finally:
         server.server_close()
+        printer.close()
 
 
 if __name__ == "__main__":
