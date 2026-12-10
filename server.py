@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import signal
+import textwrap
 import threading
 import time
 import urllib.parse
@@ -89,6 +90,207 @@ def format_line(left: str, right: str, width: int = RECEIPT_WIDTH) -> str:
     return f"{left_str}{' ' * max(1, spaces)}{right_str}\n"
 
 
+def _extract_date_and_time(payload: dict[str, Any]) -> tuple[str, str]:
+    """Return (date_str, time_str) from explicit date/time fields, timestamp, or current local time."""
+    raw_date = str(payload.get("date") or "").strip()
+    raw_time = str(payload.get("time") or "").strip()
+    if raw_date or raw_time:
+        now = datetime.datetime.now()
+        return raw_date or now.strftime("%d.%m.%Y"), raw_time
+
+    raw_ts = str(payload.get("timestamp") or "").strip()
+    if raw_ts:
+        if "T" in raw_ts:
+            try:
+                dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone()
+                return dt.strftime("%d.%m.%Y"), dt.strftime("%H:%M")
+            except ValueError:
+                pass
+        parts = raw_ts.split(None, 1)
+        if len(parts) == 2:
+            return parts[0], parts[1]
+        return raw_ts, ""
+
+    now = datetime.datetime.now()
+    return now.strftime("%d.%m.%Y"), now.strftime("%H:%M")
+
+
+def _wrap_text_lines(text: str, width: int = RECEIPT_WIDTH) -> list[str]:
+    lines: list[str] = []
+    for paragraph in text.splitlines():
+        stripped = paragraph.strip()
+        if not stripped:
+            continue
+        wrapped = textwrap.wrap(
+            stripped,
+            width=width,
+            break_long_words=True,
+            break_on_hyphens=True,
+        )
+        for chunk in wrapped:
+            lines.append(f"{chunk}\n")
+    return lines
+
+
+def render_withdrawal_slip_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) -> dict[str, Any]:
+    """Build structured sections and plain-text preview for a Bargeld Entnahme slip."""
+    if payload.get("amount") is None or str(payload.get("amount")).strip() == "":
+        raise ValueError("Kein Betrag ('amount') in den Druckdaten enthalten")
+
+    amount = to_decimal(payload.get("amount"))
+    currency = str(payload.get("currency") or "CHF").strip()
+    cash_register = str(payload.get("cash_register") or "Kasse").strip()
+    user = str(payload.get("user") or payload.get("user_name") or payload.get("cashier") or "").strip()
+    reason = str(payload.get("reason") or payload.get("description") or "").strip()
+    title = str(payload.get("title") or "BARGELD ENTNAHME").strip()
+    date_str, time_str = _extract_date_and_time(payload)
+
+    separator = "-" * width + "\n"
+    double_sep = "=" * width + "\n"
+    store_name = STORE_HEADER_LINES[0]
+
+    header_lines: list[str] = [format_line("Datum:", date_str, width)]
+    if time_str:
+        header_lines.append(format_line("Zeit:", time_str, width))
+    header_lines.append(format_line("Kasse:", cash_register, width))
+    if user:
+        header_lines.append(format_line("Benutzer:", user, width))
+
+    highlight_line = format_line(f"BETRAG {currency}", fmt_chf(amount), width)
+
+    reason_lines: list[str] = []
+    if reason:
+        reason_lines.append("Grund:\n")
+        reason_lines.extend(_wrap_text_lines(reason, width))
+
+    preview = (
+        f"{store_name.center(width).rstrip()}\n"
+        f"{title.center(width).rstrip()}\n"
+        + separator
+        + "".join(header_lines)
+        + separator
+        + double_sep
+        + highlight_line
+        + double_sep
+        + ("".join(reason_lines) + separator if reason_lines else "")
+    )
+
+    return {
+        "is_slip": True,
+        "slip_type": "withdrawal",
+        "store_name": store_name,
+        "title": title,
+        "header_lines": header_lines,
+        "detail_lines": [],
+        "highlight_line": highlight_line,
+        "reason_lines": reason_lines,
+        "separator": separator,
+        "double_sep": double_sep,
+        "preview": preview,
+    }
+
+
+def render_cash_count_slip_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) -> dict[str, Any]:
+    """Build structured sections and plain-text preview for a Kassensturz Differenz slip."""
+    raw_expected = payload.get("expected_amount")
+    raw_counted = payload.get("counted_amount")
+    raw_diff = payload.get("difference")
+
+    has_expected = raw_expected is not None and str(raw_expected).strip() != ""
+    has_counted = raw_counted is not None and str(raw_counted).strip() != ""
+    has_diff = raw_diff is not None and str(raw_diff).strip() != ""
+
+    expected = to_decimal(raw_expected) if has_expected else None
+    counted = to_decimal(raw_counted) if has_counted else None
+
+    if has_diff:
+        difference = to_decimal(raw_diff)
+    elif expected is not None and counted is not None:
+        difference = (counted - expected).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        raise ValueError("Keine Differenz ('difference') in den Druckdaten enthalten")
+
+    currency = str(payload.get("currency") or "CHF").strip()
+    cash_register = str(payload.get("cash_register") or "Kasse").strip()
+    user = str(payload.get("user") or payload.get("user_name") or payload.get("cashier") or "").strip()
+    title = str(payload.get("title") or "KASSENSTURZ DIFFERENZ").strip()
+    reason = str(payload.get("reason") or payload.get("description") or "").strip()
+    if not reason:
+        if difference < Decimal("0.00"):
+            reason = "Kassensturz Differenz (Fehlbetrag)"
+        elif difference > Decimal("0.00"):
+            reason = "Kassensturz Differenz (Überschuss)"
+        else:
+            reason = "Kassensturz"
+    date_str, time_str = _extract_date_and_time(payload)
+
+    separator = "-" * width + "\n"
+    double_sep = "=" * width + "\n"
+    store_name = STORE_HEADER_LINES[0]
+
+    header_lines: list[str] = [format_line("Datum:", date_str, width)]
+    if time_str:
+        header_lines.append(format_line("Zeit:", time_str, width))
+    header_lines.append(format_line("Kasse:", cash_register, width))
+    if user:
+        header_lines.append(format_line("Benutzer:", user, width))
+
+    detail_lines: list[str] = []
+    if expected is not None:
+        detail_lines.append(format_line("Soll-Bestand:", f"{currency} {fmt_chf(expected)}", width))
+    if counted is not None:
+        detail_lines.append(format_line("Ist-Bestand:", f"{currency} {fmt_chf(counted)}", width))
+
+    diff_str = f"+{fmt_chf(difference)}" if difference > Decimal("0.00") else fmt_chf(difference)
+    highlight_line = format_line(f"DIFFERENZ {currency}", diff_str, width)
+
+    reason_lines: list[str] = []
+    if reason:
+        reason_lines.append("Grund:\n")
+        reason_lines.extend(_wrap_text_lines(reason, width))
+
+    preview = (
+        f"{store_name.center(width).rstrip()}\n"
+        f"{title.center(width).rstrip()}\n"
+        + separator
+        + "".join(header_lines)
+        + separator
+        + "".join(detail_lines)
+        + double_sep
+        + highlight_line
+        + double_sep
+        + ("".join(reason_lines) + separator if reason_lines else "")
+    )
+
+    return {
+        "is_slip": True,
+        "slip_type": "cash_count",
+        "store_name": store_name,
+        "title": title,
+        "header_lines": header_lines,
+        "detail_lines": detail_lines,
+        "highlight_line": highlight_line,
+        "reason_lines": reason_lines,
+        "separator": separator,
+        "double_sep": double_sep,
+        "preview": preview,
+    }
+
+
+def render_document_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) -> dict[str, Any]:
+    """Dispatch between sales receipt and cash slip rendering based on payload type."""
+    doc_type = str(
+        payload.get("type") or payload.get("receipt_type") or payload.get("document_type") or "receipt"
+    ).strip().lower()
+    if doc_type in ("withdrawal", "entnahme", "cash_withdrawal", "bargeld_entnahme", "transfer"):
+        return render_withdrawal_slip_lines(payload, width=width)
+    if doc_type in ("cash_count", "kassensturz", "reconciliation", "cash_count_difference", "kassensturz_differenz"):
+        return render_cash_count_slip_lines(payload, width=width)
+    return render_receipt_lines(payload, width=width)
+
+
 def render_receipt_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) -> dict[str, Any]:
     """
     Build structured sections and plain-text preview for the receipt.
@@ -110,6 +312,9 @@ def render_receipt_lines(payload: dict[str, Any], width: int = RECEIPT_WIDTH) ->
     elif payment_method_raw in ("cash", "bar", "barzahlung"):
         payment_label = "Barzahlung"
         is_cash = True
+    elif payment_method_raw in ("invoice", "rechnung"):
+        payment_label = "Rechnung"
+        is_cash = False
     else:
         payment_label = payment_method_raw.capitalize() or "Zahlung"
         is_cash = False
@@ -590,13 +795,15 @@ class EpsonReceiptPrinter:
 
     def print_receipt(self, payload: dict[str, Any]) -> dict[str, Any]:
         is_mock = bool(payload.get("mock") or self.default_mock)
-        rendered = render_receipt_lines(payload)
+        rendered = render_document_lines(payload)
+        is_slip = bool(rendered.get("is_slip"))
+        doc_label = "Beleg" if is_slip else "Quittung"
 
         with self._lock:
             if is_mock:
                 if HAS_ESCPOS and Dummy is not None:
                     self._build_receipt_bytes(rendered)
-                logger.info("Mock receipt printed:\n%s", rendered["preview"])
+                logger.info("Mock %s printed:\n%s", "slip" if is_slip else "receipt", rendered["preview"])
                 print("\n--- MOCK RECEIPT START ---")
                 print(rendered["preview"], end="")
                 print("--- MOCK RECEIPT END ---\n")
@@ -605,19 +812,19 @@ class EpsonReceiptPrinter:
                     "status": "printed",
                     "mock": True,
                     "device": f"{self.vendor_id:04x}:{self.product_id:04x}",
-                    "result_message": "Quittung gedruckt (Mock-Modus)",
+                    "result_message": f"{doc_label} gedruckt (Mock-Modus)",
                     "receipt_preview": rendered["preview"],
                 }
 
             raw_bytes = self._build_receipt_bytes(rendered)
-            self._send_usb_bytes_locked(raw_bytes, operation="print_receipt")
+            self._send_usb_bytes_locked(raw_bytes, operation="print_slip" if is_slip else "print_receipt")
 
             return {
                 "success": True,
                 "status": "printed",
                 "mock": False,
                 "device": f"{self.vendor_id:04x}:{self.product_id:04x}",
-                "result_message": "Quittung erfolgreich gedruckt",
+                "result_message": f"{doc_label} erfolgreich gedruckt",
                 "receipt_preview": rendered["preview"],
             }
 
@@ -654,7 +861,47 @@ class EpsonReceiptPrinter:
             }
 
     @staticmethod
+    def _write_slip_escpos(printer: Any, rendered: dict[str, Any]) -> None:
+        printer.hw("INIT")
+        store_name = rendered.get("store_name") or STORE_HEADER_LINES[0]
+        title = rendered.get("title") or "BELEG"
+
+        printer.set(align="center", bold=True, double_height=False, double_width=False)
+        printer.text(f"{store_name}\n")
+        printer.set(align="center", bold=True, double_height=True, double_width=False)
+        printer.text(f"{title}\n")
+
+        printer.set(align="left", bold=False, double_height=False, double_width=False)
+        printer.text(rendered["separator"])
+
+        for line in rendered["header_lines"]:
+            printer.text(line)
+        printer.text(rendered["separator"])
+
+        for line in rendered.get("detail_lines") or []:
+            printer.text(line)
+
+        printer.text(rendered["double_sep"])
+        printer.set(align="left", bold=True, double_height=True, double_width=False)
+        printer.text(rendered["highlight_line"])
+        printer.set(align="left", bold=False, double_height=False, double_width=False)
+        printer.text(rendered["double_sep"])
+
+        reason_lines = rendered.get("reason_lines") or []
+        if reason_lines:
+            for line in reason_lines:
+                printer.text(line)
+            printer.text(rendered["separator"])
+
+        printer.text("\n\n")
+        printer.cut()
+
+    @staticmethod
     def _write_escpos(printer: Any, rendered: dict[str, Any]) -> None:
+        if rendered.get("is_slip"):
+            EpsonReceiptPrinter._write_slip_escpos(printer, rendered)
+            return
+
         printer.hw("INIT")
         store_lines = rendered.get("store_header_lines") or STORE_HEADER_LINES
         if store_lines:
@@ -818,7 +1065,7 @@ class PrinterRequestHandler(BaseHTTPRequestHandler):
                 )
             return
 
-        if path != "/print":
+        if path not in ("/print", "/print_slip"):
             self._send_json(
                 404,
                 {"success": False, "status": "error", "result_message": f"Unbekannter Pfad: {path}"},

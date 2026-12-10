@@ -81,6 +81,40 @@ def build_fake_receipt(payment_method: str = "cash", mock: bool = False) -> dict
     return payload
 
 
+def build_fake_withdrawal_slip(mock: bool = False) -> dict[str, Any]:
+    now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+    payload: dict[str, Any] = {
+        "type": "withdrawal",
+        "cash_register": "Hauptkasse 1",
+        "user": "Admin",
+        "timestamp": now_str,
+        "currency": "CHF",
+        "amount": 50.00,
+        "reason": "Abschöpfen",
+    }
+    if mock:
+        payload["mock"] = True
+    return payload
+
+
+def build_fake_cash_count_slip(mock: bool = False) -> dict[str, Any]:
+    now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+    payload: dict[str, Any] = {
+        "type": "cash_count",
+        "cash_register": "Hauptkasse 1",
+        "user": "Admin",
+        "timestamp": now_str,
+        "currency": "CHF",
+        "expected_amount": 250.00,
+        "counted_amount": 245.50,
+        "difference": -4.50,
+        "reason": "Kassensturz Differenz (Fehlbetrag)",
+    }
+    if mock:
+        payload["mock"] = True
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Send fake receipt data to the Epson TM-m30 receipt printer server."
@@ -97,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Printer server TCP port (default: 8081)",
     )
     parser.add_argument(
+        "--type",
+        choices=["receipt", "withdrawal", "cash_count"],
+        default="receipt",
+        help="Document type to test ('receipt', 'withdrawal', or 'cash_count', default: 'receipt')",
+    )
+    parser.add_argument(
         "--payment-method",
         choices=["cash", "card"],
         default="cash",
@@ -110,9 +150,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     url = f"http://{args.host}:{args.port}/print"
-    payload = build_fake_receipt(payment_method=args.payment_method, mock=args.mock)
+    if args.type == "withdrawal":
+        payload = build_fake_withdrawal_slip(mock=args.mock)
+        desc = "withdrawal slip"
+    elif args.type == "cash_count":
+        payload = build_fake_cash_count_slip(mock=args.mock)
+        desc = "cash_count slip"
+    else:
+        payload = build_fake_receipt(payment_method=args.payment_method, mock=args.mock)
+        desc = f"receipt ({args.payment_method})"
 
-    print(f"Sending test receipt ({args.payment_method}) to {url} ...")
+    print(f"Sending test {desc} to {url} ...")
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,

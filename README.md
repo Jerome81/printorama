@@ -54,8 +54,10 @@ Returns server health, configured USB device ID, connection state (`usb_connecte
 ### `POST /reconnect`
 Cleanly releases and re-opens the persistent USB handle (without a USB bus reset).
 
-### `POST /print`
-Prints a receipt with all line items, discounts, tax rates, payment method, cash tendered/change, and MWST summary.
+### `POST /print` (and `POST /print_slip`)
+Prints a sales receipt (`type: "receipt"` or omitted) with all line items, discounts, tax rates, payment method, cash tendered/change, and MWST summary — or an internal cash slip:
+- `type: "withdrawal"`: Bargeld Entnahme slip containing date, time, cash register, logged-in user, amount, and reason.
+- `type: "cash_count"`: Kassensturz Differenz slip containing date, time, cash register, logged-in user, expected amount (`expected_amount`), counted amount (`counted_amount`), signed `difference`, and reason.
 
 ### `GET /open_drawer`
 Sends the ESC/POS cash drawer kick pulse (`printer.cashdraw(pin)`, default `pin=2`, supports `?pin=2` or `?pin=5`).
@@ -110,3 +112,19 @@ A service unit is provided at `config/systemd/printorama.service`. It reads opti
 
 2. **Avoid competing CUPS / `usblp` queues:** Ensure the Epson USB printer is not also managed by a CUPS printer queue on the same host (CUPS status polling can contend for the USB interface or enable ASB).
 
+
+## Create a service
+Create /home/USERNAME/code/printorama/.env:
+
+```env
+PRINTER_PRODUCT_ID=0e2a
+```
+The ID can be found with `lsusb` on the printer machine, e.g. `04b8:0e20` or `04b8:0e2a`
+
+(Adjust User= / Group= / paths in the service file if the Cafe machine uses a different user or path.) -> `sudo nano ./config/systemd/printorama.service`
+
+Install and start:
+bash
+sudo cp /home/outpost/code/printorama/config/systemd/printorama.service /etc/systemd/system/printorama.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now printorama.service
